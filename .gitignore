@@ -1,0 +1,5 @@
+out/
+checks/
+*.p12
+pass
+*.idsig
