@@ -6,6 +6,8 @@ A=${ANDROID_JAR:-../android-35/android.jar}
 bash deps.sh
 mkdir -p out/{res/drawable,libs,src,dex,classes}
 cp orbit.xml out/res/drawable/
+mkdir -p out/res/drawable-nodpi
+cp hardware.png out/res/drawable-nodpi/
 for d in deps/*/res;do
  "$B/aapt2" compile --dir "$d" -o "out/libs/$(basename "$(dirname "$d")").zip"
 done
@@ -19,7 +21,7 @@ for name in OrbitBuds OrbitPhone;do
 done
 jars=(deps/*/classes.jar deps/*.jar)
 cpj=$(IFS=:;echo "${jars[*]}")
-src=(Main.java Wire.java Link.java Phone.java Relay.java $(find out/src -name R.java))
+src=(Studio.java Readings.java Main.java Wire.java Link.java Phone.java Relay.java $(find out/src -name R.java))
 if [ -f ../ecj.jar ];then
  java -jar ../ecj.jar -nowarn -proc:none -1.8 -classpath "$A:$cpj" -d out/classes "${src[@]}"
 else

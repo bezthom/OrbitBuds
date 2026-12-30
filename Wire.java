@@ -4,19 +4,25 @@ import java.util.Arrays;
 
 final class Wire {
     static int check(byte[] data,int length){
+        return check(data,0,length);
+    }
+    static int check(byte[] data,int start,int length){
         int sum=65535;
-        for(int i=0;i<length;i++){
+        for(int i=start;i<start+length;i++){
             sum^=data[i]&255;
             for(int bit=0;bit<8;bit++) sum=(sum>>>1)^((sum&1)*0xa001);
         }
         return sum;
     }
     static byte[] packet(int command,int sequence,int... data){
+        return packetFor(false,command,sequence,data);
+    }
+    static byte[] packetFor(boolean fixed,int command,int sequence,int... data){
         int end=8+data.length;
         byte[] b=new byte[end+2];
-        b[0]=85;b[1]=96;b[2]=1;
+        b[0]=85;b[1]=(byte)(fixed?32:96);b[2]=(byte)(fixed&&command==0xc007?81:1);
         b[3]=(byte)command;b[4]=(byte)(command>>8);
-        b[5]=(byte)data.length;b[6]=(byte)(data.length>>8);b[7]=(byte)sequence;
+        b[5]=(byte)data.length;b[6]=(byte)(data.length>>8);b[7]=(byte)(fixed?0:sequence);
         for(int i=0;i<data.length;i++) b[i+8]=(byte)data[i];
         int c=check(b,end);
         b[end]=(byte)c;b[end+1]=(byte)(c>>8);
@@ -31,7 +37,11 @@ final class Wire {
             if(size>2048)throw new IOException("Unexpected frame");
             byte[] b=Arrays.copyOf(h,8+size);
             in.readFully(b,8,size);
-            if((h[1]&32)!=0 && (in.readUnsignedByte()|(in.readUnsignedByte()<<8))!=check(b,b.length))continue;
+            if((h[1]&0x60)!=0){
+                int crc=in.readUnsignedByte()|(in.readUnsignedByte()<<8);
+                // B172 replies cover only the payload. Also support whole-frame CRCs.
+                if(crc!=check(b,8,size)&&crc!=check(b,b.length))continue;
+            }
             return b;
         }
     }

@@ -20,12 +20,31 @@ public class Relay extends Service implements MessageClient.OnMessageReceivedLis
     volatile BluetoothSocket socket;
     String node,session;
     int seq,ring;
+    final Readings history=new Readings();
+    static volatile boolean savedCase;
     boolean ready;
+    final Runnable sample=()->{
+        if(socket!=null&&ready)send(Link.encode(0xc007));
+    };
+    void sampleCase(){
+        ui.removeCallbacks(sample);
+        ui.postDelayed(sample,1600);
+        ui.postDelayed(sample,4200);
+    }
+    volatile boolean fixed;
+    int attempt;
+    BluetoothDevice buds;
+    String lastError="";
+    boolean opening;
+    final Runnable timeout=()->{
+        if(socket!=null&&!ready)retry(socket,opening?"B1 · Bluetooth connection timed out":"B2 · No battery reply");
+    };
     MessageClient client;
     public IBinder onBind(Intent i){return null;}
     void state(String s,String d){status=s;detail=d;}
     public int onStartCommand(Intent intent,int flags,int startId){
-        if(running)return START_NOT_STICKY;
+        if(checkSelfPermission("android.permission.BLUETOOTH_CONNECT")!=0){stopSelf();return START_NOT_STICKY;}
+        if(running)return START_STICKY;
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("relay","Watch connection",NotificationManager.IMPORTANCE_LOW));
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,Phone.class),PendingIntent.FLAG_IMMUTABLE);
@@ -35,12 +54,20 @@ public class Relay extends Service implements MessageClient.OnMessageReceivedLis
         state("Starting…","Connecting to Google Play services.");
         client=Wearable.getMessageClient(this);
         client.addListener(this).addOnSuccessListener(ok->{
-            if(running&&!ready)state("Ready for watch","Open Orbit Buds on your watch. Leave your earbuds connected to this phone.");
-        }).addOnFailureListener(e->{stopSelf();});
-        return START_NOT_STICKY;
+            if(running&&socket==null){
+                open();
+                if(socket!=null)ui.postDelayed(idle,45000);
+            }
+        }).addOnFailureListener(e->state("W1 · Watch service failed","Check Google Play services. Stop and restart the relay."));
+        return START_STICKY;
     }
     void reply(byte[] b){
-        if(node!=null)client.sendMessage(node,Link.REPLY+session,b);
+        if(node!=null){
+            String key=session;
+            client.sendMessage(node,Link.REPLY+key,b).addOnFailureListener(e->{
+                if(key.equals(session))state("W2 · Reply failed","Open Orbit Buds on your nearby watch and reconnect.");
+            });
+        }
     }
     void error(String message){
         state("Check connection",message);
@@ -67,8 +94,8 @@ public class Relay extends Service implements MessageClient.OnMessageReceivedLis
             if(cmd>=0xf000)return;
             open();
         }
-        if(socket==null)return;
-        if(cmd>=0xf000&&!ready)return;
+        if(socket==null||!ready)return;
+        if(cmd==0xc007&&(levels[2]<0||savedCase))sampleCase();
         if(cmd==0xf002){
             ui.removeCallbacks(stopRing);
             if(b[3]==1){
@@ -85,59 +112,105 @@ public class Relay extends Service implements MessageClient.OnMessageReceivedLis
             for(BluetoothDevice d:adapter.getBondedDevices()){
                 String name=d.getName();
                 if(name==null||!"CMF Buds Pro 2".equalsIgnoreCase(name.trim()))continue;
-                BluetoothSocket s=d.createRfcommSocketToServiceRecord(CHANNEL);
-                socket=s;state("Watch connected","Opening the earbud controls…");
-                ui.postDelayed(()->{if(socket==s&&!ready)error("Close Nothing X, wake your buds and retry.");},11500);
-                queue.execute(()->{
-                    try{
-                        s.connect();
-                        new Thread(()->read(s),"CMF reader").start();
-                    }catch(Exception ex){failed(s);}
-                });
+                history.select(d.getAddress());buds=d;attempt=0;lastError="";attemptOpen();
                 return;
             }
-            error("Pair CMF Buds Pro 2 with your phone using their original name.");
-        }catch(Exception ex){error("Check Nearby devices access on your phone.");}
+            error("B0 · Pair CMF Buds Pro 2 with this phone.");
+        }catch(SecurityException ex){error("B0 · Allow Nearby devices on phone.");}
+        catch(Exception ex){error("B0 · Bluetooth unavailable.");}
     }
-    void failed(BluetoothSocket s){
-        ui.post(()->{if(socket==s)error("Close Nothing X, connect buds to phone and retry.");});
+    void attemptOpen(){
+        try{
+            attempt++;ready=false;opening=true;fixed=attempt==2;
+            BluetoothSocket s=buds.createRfcommSocketToServiceRecord(CHANNEL);
+            socket=s;
+            state("Testing buds · "+attempt+"/2",lastError.isEmpty()?"Opening the CMF control connection…":lastError+" · Retrying…");
+            ui.postDelayed(timeout,4200);
+            queue.execute(()->{
+                try{
+                    if(socket!=s)return;
+                    s.connect();
+                    ui.post(()->{
+                        if(socket!=s)return;
+                        ui.removeCallbacks(timeout);opening=false;
+                        state("Reading battery","Control connection open · Waiting for a reading.");
+                        new Thread(()->read(s),"CMF reader").start();
+                        send(Link.encode(0xc007));
+                        ui.postDelayed(()->{
+                            if(socket==s&&s!=retired&&!ready){
+                                fixed=!fixed;
+                                send(Link.encode(0xc007));
+                            }
+                        },1000);
+                        ui.postDelayed(timeout,2450);
+                    });
+                }catch(Exception ex){failed(s,"B1 · Control connection failed",ex);}
+            });
+        }catch(SecurityException ex){error("B0 · Allow Nearby devices on phone.");}
+        catch(IOException ex){error("B1 · Could not open Bluetooth socket.");}
     }
+    void retry(BluetoothSocket s,String why){
+        if(socket!=s)return;
+        ui.removeCallbacks(timeout);
+        if(ready||attempt>=2){error(why);return;}
+        lastError=why;retired=s;
+        try{s.close();}catch(IOException ignored){}
+        // Keep this closed socket as a placeholder so bursts cannot open duplicate connections.
+        ui.postDelayed(()->{if(socket==s&&running)attemptOpen();},420);
+    }
+    void failed(BluetoothSocket s,String why,Exception ex){
+        ui.post(()->{
+            if(socket!=s||s==retired)return;
+            retry(s,why+" ("+ex.getClass().getSimpleName()+")");
+        });
+    }
+    BluetoothSocket retired;
     void read(BluetoothSocket s){
         try{
             DataInputStream in=new DataInputStream(new BufferedInputStream(s.getInputStream()));
             while(socket==s){
                 byte[] b=Wire.next(in);
                 ui.post(()->{
-                    if(socket!=s||b.length<9)return;
+                    if(socket!=s||s==retired||b.length<9)return;
                     switch(Wire.word(b,3)|0x8000){
                         case 0xc007:case 0xe001:
-                            levels=Wire.battery(b);ready=true;
-                            state("Connected","Your watch is using this phone to control your earbuds.");break;
+                            int[] battery=Wire.battery(b);
+                            if(battery[0]<0&&battery[1]<0&&battery[2]<0)return;
+                            levels=history.merge(battery,SystemClock.elapsedRealtime());
+                            savedCase=battery[2]<0&&levels[2]>=0;
+                            if(battery[2]>=0)ui.removeCallbacks(sample);
+                            else if(!ready)sampleCase();
+                            boolean first=!ready;ready=true;ui.removeCallbacks(timeout);
+                            if(first&&node!=null){
+                                send(Link.encode(0xc01e));send(Link.encode(0xc050));send(Link.encode(0xc042));
+                            }
+                            state(node==null?"Buds connected":"Connected",node==null?"Battery test passed. Open Orbit Buds on your watch.":"Watch request received · Earbuds responding.");break;
                         case 0xc01e:case 0xe003:case 0xc042:case 0xc050:break;
                         default:return;
                     }
-                    reply(b);
+                    int type=Wire.word(b,3)|0x8000;
+                    reply(type==0xc007||type==0xe001?Readings.snapshot(b,levels,savedCase):b);
                 });
             }
-        }catch(Exception e){failed(s);}
+        }catch(Exception e){failed(s,"B3 · Bluetooth read failed",e);}
     }
     void write(BluetoothSocket s,byte[] b)throws IOException{
         int[] args=new int[b.length-2];
         for(int i=0;i<args.length;i++)args[i]=b[i+2]&255;
-        seq=seq%255+1;s.getOutputStream().write(Wire.packet(Wire.word(b,0),seq,args));
+        seq=seq%255+1;s.getOutputStream().write(Wire.packetFor(fixed,Wire.word(b,0),seq,args));
     }
     void send(byte[] b){
         BluetoothSocket s=socket;
         if(s==null)return;
         queue.execute(()->{
-            if(socket!=s)return;
-            try{write(s,b);Thread.sleep(110);}catch(Exception ex){failed(s);}
+            if(socket!=s||s==retired)return;
+            try{write(s,b);Thread.sleep(110);}catch(Exception ex){failed(s,"B4 · Bluetooth write failed",ex);}
         });
     }
     void disconnect(){
         ui.removeCallbacksAndMessages(null);
         BluetoothSocket s=socket;socket=null;ready=false;
-        levels=new int[]{-1,-1,-1};
+        savedCase=false;levels=new int[]{-1,-1,-1};
         int tone=ring;ring=0;session=node=null;
         if(s!=null){
             Runnable end=()->{

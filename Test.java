@@ -1,7 +1,11 @@
 package dev.orbit.buds;
 import java.io.*;
 public class Test {
+ static String hex(byte[] b){StringBuilder s=new StringBuilder();for(byte x:b)s.append(String.format("%02x",x&255));return s.toString();}
  public static void main(String[] args)throws Exception{
+  assert hex(Wire.packetFor(true,0xc007,83)).equals("55205107c0000000208b");
+  assert hex(Wire.packetFor(false,0xc007,1)).equals("55600107c0000001acdf");
+  assert hex(Wire.packetFor(true,0xf00f,9,1,7,0)).equals("5520010ff0030000010700f95f");
   assert Wire.check("123456789".getBytes(),9)==0x4b37;
   byte[] a=Wire.packet(0x4007,1,3,2,80,3,188,4,50);
   ByteArrayOutputStream o=new ByteArrayOutputStream();
