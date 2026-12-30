@@ -1,28 +1,20 @@
 package dev.orbit.buds;
 
 import android.app.Activity;
-import android.bluetooth.*;
-import android.content.*;
 import android.content.res.ColorStateList;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.os.*;
-import android.provider.Settings;
 import android.view.*;
 import android.widget.*;
 import java.util.UUID;
-import java.io.*;
-import java.util.concurrent.*;
+import com.google.android.gms.wearable.*;
 
-public class Main extends Activity {
+public class Main extends Activity implements MessageClient.OnMessageReceivedListener {
     static final int MINT=0xffa0f4d0, BLUE=0xffbbc1ff, CARD=0xff202228, WHITE=0xfff5f6fd, GREY=0xffb3b6c4, CORAL=0xffffad9e;
-    static final String PERM="android.permission.BLUETOOTH_CONNECT";
     static final String[] EQ={"Dirac Opteo","Rock","Electronic","Pop","Vocals","Classical","Custom"};
-    static final UUID SERVICE=UUID.fromString("aeac4a03-dff5-498f-843a-34487cf133eb");
     final Handler ui=new Handler(Looper.getMainLooper());
-    final ExecutorService writer=Executors.newSingleThreadExecutor();
-    volatile BluetoothSocket socket;
-    int seq,mode=-1,eq=-1,ring,screen;
+    int mode=-1,eq=-1,ring,screen;
     int[] cells={-1,-1,-1};
     boolean online,demo;
     float scale;
@@ -55,7 +47,6 @@ public class Main extends Activity {
     }
     @Override public void onStart(){super.onStart();connect();}
     @Override public void onStop(){close();super.onStop();}
-    @Override public void onDestroy(){writer.shutdown();super.onDestroy();}
     @Override public void onBackPressed(){
         if(screen!=0)home();else if(demo)connect();else super.onBackPressed();
     }
@@ -83,16 +74,12 @@ public class Main extends Activity {
         t.setOnClickListener(v->{v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);tap.run();});
         return t;
     }
-    void settings(String action){
-        try{startActivity(new Intent(action));}catch(Exception e){startActivity(new Intent(Settings.ACTION_SETTINGS));}
-    }
     void help(String text,String button,Runnable tap){
         page(0,25);
         label("Orbit Buds",20,MINT,140,30);
         label(text,13,WHITE,154,60);
         chip(button,BLUE,tap);
         chip("Try demo",CARD,this::preview);
-        chip("Retry",CARD,this::connect);
     }
     void preview(){
         close();demo=true;cells=new int[]{86,72,54};mode=4;eq=3;firmware="";home();
@@ -100,7 +87,7 @@ public class Main extends Activity {
     void home(){
         if(ring!=0)stopTone();
         page(0,17);
-        label(demo?"DEMO":"CMF",11,MINT,95,16);
+        label(demo?"DEMO":"VIA PHONE",11,MINT,95,16);
         label("Buds Pro 2",18,WHITE,145,24);
         meter=new Meter();list.addView(meter,px(176),px(68));
         noise=chip("",BLUE,this::modes);
@@ -189,74 +176,52 @@ public class Main extends Activity {
             }
         }
     }
+    String phone,session;
+    final Runnable lost=()->fail("No reply. Start Orbit Buds on your phone and check the buds.");
     void close(){
-        BluetoothSocket old=socket;
-        socket=null;online=false;demo=false;
+        if(ring!=0)stopTone();
+        online=false;demo=false;phone=null;session=null;
         ui.removeCallbacksAndMessages(null);
-        int stopping=ring;ring=0;
-        if(old!=null){
-            Runnable finish=()->{
-                try{if(stopping!=0)write(old,0xf002,stopping,0);}catch(Exception ignored){}
-                try{old.close();}catch(IOException ignored){}
-            };
-            if(stopping!=0)writer.execute(finish);else finish.run();
-        }
+        Wearable.getMessageClient(this).removeListener(this);
     }
-    void fail(BluetoothSocket s){
-        if(socket!=s)return;
-        close();
-        help("Open the case and close Nothing X on your phone. Then retry.","Reconnect",this::connect);
+    void fail(String message){
+        close();help(message,"Reconnect",this::connect);
     }
     void connect(){
         close();mode=eq=-1;cells=new int[]{-1,-1,-1};firmware="";
-        if(checkSelfPermission(PERM)!=0){
-            help("Allow Nearby devices to connect to your paired buds.","Allow access",()->requestPermissions(new String[]{PERM},1));
-            return;
+        page(0,40);
+        label("Orbit Buds",18,MINT,140,35);
+        label("Finding your phone…",13,WHITE,153,37);
+        chip("Try demo",CARD,this::preview);
+        String id=UUID.randomUUID().toString();session=id;
+        ui.postDelayed(lost,16000);
+        Wearable.getMessageClient(this).addListener(this).addOnSuccessListener(ok->{
+            if(!id.equals(session))return;
+            Wearable.getNodeClient(this).getConnectedNodes().addOnSuccessListener(nodes->{
+                if(!id.equals(session))return;
+                for(Node n:nodes)if(n.isNearby()){
+                    phone=n.getId();refresh();return;
+                }
+                fail("Connect your watch to your phone over Bluetooth.");
+            }).addOnFailureListener(e->{if(id.equals(session))fail("Check your phone connection.");});
+        }).addOnFailureListener(e->{if(id.equals(session))fail("Check Google Play services.");});
+    }
+    public void onMessageReceived(MessageEvent e){
+        if(phone==null||!phone.equals(e.getSourceNodeId())||!(Link.REPLY+session).equals(e.getPath()))return;
+        byte[] b=e.getData();
+        if(b==null||b.length==0)return;
+        if(b[0]!=85){fail(new String(b,java.nio.charset.StandardCharsets.UTF_8));return;}
+        if(b.length>=9&&((Wire.word(b,3)|0x8000)==0xc007||(Wire.word(b,3)|0x8000)==0xe001)){
+            ui.removeCallbacks(lost);
         }
-        try{
-            BluetoothAdapter adapter=getSystemService(BluetoothManager.class).getAdapter();
-            if(adapter!=null&&adapter.isEnabled())for(BluetoothDevice d:adapter.getBondedDevices()){
-                String name=d.getName();
-                if(name==null||!name.trim().equalsIgnoreCase("CMF Buds Pro 2"))continue;
-                BluetoothSocket s=d.createRfcommSocketToServiceRecord(SERVICE);
-                socket=s;
-                page(0,51);label("Connecting…",17,MINT,150,46);
-                chip("Cancel",CARD,()->{close();help("Connection cancelled.","Connect",this::connect);});
-                ui.postDelayed(()->{if(socket==s&&!online)fail(s);},12000);
-                new Thread(()->listen(s)).start();
-                return;
-            }
-            help("Pair CMF Buds Pro 2 in the watch’s Bluetooth settings.","Bluetooth",()->settings(Settings.ACTION_BLUETOOTH_SETTINGS));
-        }catch(Exception e){close();help("Check Bluetooth and Nearby devices access.","Settings",()->settings(Settings.ACTION_SETTINGS));}
-    }
-    @Override public void onRequestPermissionsResult(int code,String[] names,int[] results){
-        super.onRequestPermissionsResult(code,names,results);
-        if(checkSelfPermission(PERM)==0)connect();
-        else help("Enable Nearby devices for Orbit Buds in Settings.","Settings",()->settings(Settings.ACTION_SETTINGS));
-    }
-    void listen(BluetoothSocket s){
-        try{
-            s.connect();
-            DataInputStream in=new DataInputStream(new BufferedInputStream(s.getInputStream()));
-            ui.post(()->{if(socket==s)refresh();});
-            while(socket==s){
-                byte[] frame=Wire.next(in);
-                ui.post(()->{if(socket==s)receive(frame);});
-            }
-        }catch(Exception e){ui.post(()->fail(s));}
-    }
-    void write(BluetoothSocket s,int cmd,int... args)throws IOException{
-        seq=seq%255+1;
-        s.getOutputStream().write(Wire.packet(cmd,seq,args));
+        receive(b);
     }
     void command(int cmd,int... args){
-        BluetoothSocket s=socket;
-        if(s==null)return;
-        writer.execute(()->{
-            if(socket!=s)return;
-            try{write(s,cmd,args);Thread.sleep(110);}
-            catch(Exception e){ui.post(()->fail(s));}
-        });
+        if(phone==null)return;
+        String id=session;
+        if(cmd==0xc007){ui.removeCallbacks(lost);ui.postDelayed(lost,16000);}
+        Wearable.getMessageClient(this).sendMessage(phone,Link.REQUEST+id,Link.encode(cmd,args))
+            .addOnFailureListener(e->{if(id.equals(session))fail("Phone unreachable. Check Bluetooth.");});
     }
     void later(int cmd){ui.postDelayed(()->command(cmd),420);}
     void refresh(){command(0xc007);command(0xc01e);command(0xc050);command(0xc042);}
